@@ -367,6 +367,112 @@ cmd_send_key() {
   echo "Sent key '$key' to VM '$name'."
 }
 
+cmd_type() {
+  local name="${1:-}"
+  shift || true
+  local text="${*:-}"
+  [[ -n "$name" && -n "$text" ]] || die "Usage: phonevm type <name> <text>"
+  is_running "$name" || die "VM '$name' is not running."
+  local sock="$(vm_dir "$name")/qmp.sock"
+  [[ -S "$sock" ]] || die "QMP socket not found for '$name'."
+
+  python3 - "$sock" "$text" <<'PY'
+import json, socket, sys, time
+
+sock_path, text = sys.argv[1], sys.argv[2]
+
+SPECIAL = {
+    " ": (False, "spc"), "\n": (False, "ret"), "\t": (False, "tab"),
+    "-": (False, "minus"), "_": (True, "minus"),
+    "=": (False, "equal"), "+": (True, "equal"),
+    "[": (False, "bracket_left"), "{": (True, "bracket_left"),
+    "]": (False, "bracket_right"), "}": (True, "bracket_right"),
+    "\\": (False, "backslash"), "|": (True, "backslash"),
+    ";": (False, "semicolon"), ":": (True, "semicolon"),
+    "'": (False, "apostrophe"), '"': (True, "apostrophe"),
+    ",": (False, "comma"), "<": (True, "comma"),
+    ".": (False, "dot"), ">": (True, "dot"),
+    "/": (False, "slash"), "?": (True, "slash"),
+    "`": (False, "grave_accent"), "~": (True, "grave_accent"),
+    "!": (True, "1"), "@": (True, "2"), "#": (True, "3"),
+    "$": (True, "4"), "%": (True, "5"), "^": (True, "6"),
+    "&": (True, "7"), "*": (True, "8"), "(": (True, "9"), ")": (True, "0"),
+}
+
+def char_to_keys(ch):
+    if "a" <= ch <= "z":
+        return [{"type": "qcode", "data": ch}]
+    if "A" <= ch <= "Z":
+        return [{"type": "qcode", "data": "shift"}, {"type": "qcode", "data": ch.lower()}]
+    if "0" <= ch <= "9":
+        return [{"type": "qcode", "data": ch}]
+    if ch in SPECIAL:
+        shifted, code = SPECIAL[ch]
+        return ([{"type": "qcode", "data": "shift"}] if shifted else []) + [{"type": "qcode", "data": code}]
+    return None
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(sock_path)
+
+def recv_line():
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+recv_line()
+s.sendall(b'{"execute":"qmp_capabilities"}\n')
+recv_line()
+
+for ch in text:
+    keys = char_to_keys(ch)
+    if not keys:
+        continue
+    cmd = json.dumps({"execute": "send-key", "arguments": {"keys": keys, "hold-time": 10}}) + "\n"
+    s.sendall(cmd.encode("utf-8"))
+    recv_line()
+    time.sleep(0.015)
+
+s.close()
+PY
+}
+
+cmd_auto_setup() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Usage: phonevm auto-setup <name>"
+  load_cfg "$name"
+  is_running "$name" || die "VM '$name' is not running. Start it first."
+
+  # Ensure phone has an SSH keypair for passwordless Auto-SSH & AI exec
+  if [[ ! -f "$HOME/.ssh/id_ed25519" ]]; then
+    mkdir -p "$HOME/.ssh"
+    ssh-keygen -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519" >/dev/null
+  fi
+  local pubkey
+  pubkey=$(cat "$HOME/.ssh/id_ed25519.pub")
+
+  # Update VM config to use root for Alpine auto-setup so Auto-SSH works immediately
+  sed -i 's/^VM_SSH_USER=.*/VM_SSH_USER="root"/' "$(vm_dir "$name")/vm.conf"
+
+  echo "Auto-typing Alpine Linux + OpenSSH setup into '$name' (watch live on Screen tab)..."
+  cmd_type "$name" $'root\n'
+  sleep 1
+  cmd_type "$name" $'ip link set eth0 up && udhcpc -i eth0\n'
+  sleep 3
+  cmd_type "$name" $'echo "root:phonevm" | chpasswd\n'
+  sleep 0.5
+  cmd_type "$name" $'setup-apkrepos -1 && apk update && apk add openssh curl python3 bash\n'
+  sleep 1
+  cmd_type "$name" "mkdir -p /root/.ssh && echo '$pubkey' > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"$'\n'
+  sleep 0.5
+  cmd_type "$name" $'sed -i "s/#PermitRootLogin.*/PermitRootLogin yes/" /etc/ssh/sshd_config && rc-service sshd start\n'
+  echo "Sent full auto-setup sequence to '$name'! Wait ~15 seconds for packages to finish installing, then tap Auto-SSH."
+}
+
 cmd_info() {
   local name="${1:-}"
   [[ -n "$name" ]] || die "Missing VM name."
@@ -397,6 +503,8 @@ main() {
     exec) cmd_exec "$@" ;;
     screenshot) cmd_screenshot "$@" ;;
     send-key) cmd_send_key "$@" ;;
+    type) cmd_type "$@" ;;
+    auto-setup) cmd_auto_setup "$@" ;;
     info) cmd_info "$@" ;;
     delete) cmd_delete "$@" ;;
     -h|--help|help) usage ;;

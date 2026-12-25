@@ -299,6 +299,29 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, r.ok ? 200 : 400, r);
     }
 
+    if (req.method === "POST" && pathname === "/api/vms/type") {
+      const b = await readJsonBody(req);
+      if (!b.name || !b.text) return sendJson(res, 400, { ok: false, error: "Missing name or text" });
+      const r = await runPhoneVM(["type", b.name, b.text]);
+      return sendJson(res, r.ok ? 200 : 400, r);
+    }
+
+    if (req.method === "POST" && pathname === "/api/vms/auto-setup") {
+      const b = await readJsonBody(req);
+      if (!b.name) return sendJson(res, 400, { ok: false, error: "Missing name" });
+      // Run asynchronously so the UI stays responsive while watching the live screen
+      const child = spawn(PHONEVM_BIN, ["auto-setup", b.name], {
+        env: { ...process.env, PATH: `${path.join(HOME, ".local/bin")}:${process.env.PATH || ""}` },
+        stdio: "ignore",
+        detached: true,
+      });
+      child.unref();
+      return sendJson(res, 200, {
+        ok: true,
+        output: `Auto-setup started for '${b.name}'! Watch the live screen for ~20s, then tap Auto-SSH.`,
+      });
+    }
+
     if (req.method === "POST" && pathname === "/api/iso/download") {
       const b = await readJsonBody(req);
       const preset = b.preset || "alpine";

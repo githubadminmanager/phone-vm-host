@@ -724,6 +724,18 @@ function autoSshCurrentVm() {
   if (name) autoSshVm(name);
 }
 
+async function autoSetupCurrentVm() {
+  const name = document.getElementById("screen-vm-select").value;
+  if (!name) return;
+  try {
+    const r = await api("/api/vms/auto-setup", { name });
+    nativeCall("copyToClipboard", "", r.output || "Auto-setup running — watch screen!");
+    setTimeout(refreshStatus, 2000);
+  } catch {
+    nativeCall("copyToClipboard", "", "Bridge offline — start bridge in Setup tab.");
+  }
+}
+
 function openVmScreen(name) {
   document.getElementById("screen-vm-select").value = name;
   switchTab("screen");
