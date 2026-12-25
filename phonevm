@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+# phonevm - Lightweight QEMU VM host manager for Android (Termux)
+# Lets both the user (via VNC/RDP) and an AI coding harness (via SSH/QMP) control VMs on the phone.
+
+set -euo pipefail
+
+VM_ROOT="${PHONEVM_HOME:-$HOME/.phonevm}"
+VMS_DIR="$VM_ROOT/vms"
+SHARE_DIR="${PHONEVM_SHARE:-$HOME/vm-share}"
+
+mkdir -p "$VMS_DIR" "$SHARE_DIR"
+
+usage() {
+  cat <<'EOF'
+phonevm - Host & control Linux/Windows VMs on Android (Termux)
+
+Usage:
+  phonevm create <name> [options]
+    --os <windows|linux>     Guest OS preset (default: linux)
+    --arch <x86_64|aarch64>  CPU architecture (default: x86_64)
+    --disk <size>            Virtual disk size, e.g. 20G (default: 20G)
+    --ram <MB>               RAM in MB (default: 4096)
+    --cpus <N>               vCPU cores (default: 4)
+    --iso <path>             Installer ISO path (optional, can attach later)
+    --vnc-port <port>        Local VNC port (default: 5901)
+    --ssh-port <port>        Local SSH forward port -> guest:22 (default: 2222)
+    --rdp-port <port>        Local RDP forward port -> guest:3389 (default: 3389)
+    --ssh-user <user>        Guest SSH username (default: user)
+
+  phonevm start <name> [--iso <path>] [--cdrom-boot]
+  phonevm stop <name> [--force]
+  phonevm status <name>
+  phonevm list
+  phonevm exec <name> <command...>
+  phonevm screenshot <name> [output.ppm]
+  phonevm send-key <name> <key>       (e.g. ret, ctrl-alt-delete, a, b)
+  phonevm info <name>
+  phonevm delete <name>
+
+Examples:
+  phonevm create win11 --os windows --ram 4096 --disk 32G --iso ~/storage/downloads/tiny11.iso
+  phonevm start win11 --cdrom-boot
+  phonevm exec win11 "powershell -Command Get-ComputerInfo"
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+vm_dir() {
+  echo "$VMS_DIR/$1"
+}
+
+load_cfg() {
+  local name="$1"
+  local cfg="$(vm_dir "$name")/vm.conf"
+  [[ -f "$cfg" ]] || die "VM '$name' does not exist. Run: phonevm list"
+  # shellcheck disable=SC1090
+  source "$cfg"
+}
+
+is_running() {
+  local name="$1"
+  local pidfile="$(vm_dir "$name")/qemu.pid"
+  if [[ -f "$pidfile" ]]; then
+    local pid
+    pid=$(cat "$pidfile")
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+cmd_create() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Missing VM name. Usage: phonevm create <name> [options]"
+  [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || die "VM name must be alphanumeric, dash, or underscore."
+  shift
+
+  local os="linux"
+  local arch="x86_64"
+  local disk_size="20G"
+  local ram="4096"
+  local cpus="4"
+  local iso=""
+  local vnc_port="5901"
+  local ssh_port="2222"
+  local rdp_port="3389"
+  local ssh_user="user"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --os) os="$2"; shift 2 ;;
+      --arch) arch="$2"; shift 2 ;;
+      --disk) disk_size="$2"; shift 2 ;;
+      --ram) ram="$2"; shift 2 ;;
+      --cpus) cpus="$2"; shift 2 ;;
+      --iso) iso="$2"; shift 2 ;;
+      --vnc-port) vnc_port="$2"; shift 2 ;;
+      --ssh-port) ssh_port="$2"; shift 2 ;;
+      --rdp-port) rdp_port="$2"; shift 2 ;;
+      --ssh-user) ssh_user="$2"; shift 2 ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+
+  [[ "$os" == "windows" || "$os" == "linux" ]] || die "--os must be 'windows' or 'linux'"
+  [[ "$arch" == "x86_64" || "$arch" == "aarch64" ]] || die "--arch must be 'x86_64' or 'aarch64'"
+
+  local dir
+  dir="$(vm_dir "$name")"
+  [[ ! -d "$dir" ]] || die "VM '$name' already exists at $dir"
+  mkdir -p "$dir"
+
+  command -v qemu-img >/dev/null 2>&1 || die "qemu-img not found. Run setup.sh or: pkg install qemu-utils"
+  qemu-img create -f qcow2 "$dir/disk.qcow2" "$disk_size"
+
+  cat > "$dir/vm.conf" <<EOF
+VM_NAME="$name"
+VM_OS="$os"
+VM_ARCH="$arch"
+VM_DISK_SIZE="$disk_size"
+VM_RAM="$ram"
+VM_CPUS="$cpus"
+VM_ISO="$iso"
+VM_VNC_PORT="$vnc_port"
+VM_SSH_PORT="$ssh_port"
+VM_RDP_PORT="$rdp_port"
+VM_SSH_USER="$ssh_user"
+EOF
+
+  echo "Created VM '$name' ($os / $arch, ${ram}MB RAM, ${cpus} vCPUs, ${disk_size} disk)."
+  echo "Config: $dir/vm.conf"
+  echo "Start it with: phonevm start $name"
+}
+
+cmd_start() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Missing VM name."
+  shift
+  load_cfg "$name"
+
+  local iso_override=""
+  local cdrom_boot=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --iso) iso_override="$2"; shift 2 ;;
+      --cdrom-boot) cdrom_boot=1; shift ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+
+  if is_running "$name"; then
+    echo "VM '$name' is already running."
+    return 0
+  fi
+
+  local dir
+  dir="$(vm_dir "$name")"
+  local qemu_bin="qemu-system-${VM_ARCH}"
+  command -v "$qemu_bin" >/dev/null 2>&1 || die "$qemu_bin not found. Install it via Termux: pkg install qemu-system-${VM_ARCH}-headless"
+
+  local vnc_display=$((VM_VNC_PORT - 5900))
+  (( vnc_display >= 0 )) || die "VNC port must be >= 5900"
+
+  local iso_path="${iso_override:-$VM_ISO}"
+  local qmp_sock="$dir/qmp.sock"
+  local pidfile="$dir/qemu.pid"
+  local logfile="$dir/qemu.log"
+  rm -f "$qmp_sock"
+
+  local args=(
+    -name "$VM_NAME"
+    -m "$VM_RAM"
+    -smp "$VM_CPUS"
+    -drive "file=$dir/disk.qcow2,format=qcow2,if=virtio,cache=writeback"
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${VM_SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:${VM_RDP_PORT}-:3389"
+    -device "virtio-net-pci,netdev=net0"
+    -vnc "127.0.0.1:${vnc_display}"
+    -qmp "unix:${qmp_sock},server=on,wait=off"
+    -pidfile "$pidfile"
+    -daemonize
+  )
+
+  # Accelerator: use KVM if available, else multi-threaded TCG software emulation
+  if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    args+=(-accel kvm)
+  else
+    args+=(-accel "tcg,thread=multi")
+  fi
+
+  if [[ "$VM_ARCH" == "x86_64" ]]; then
+    if [[ "$VM_OS" == "windows" ]]; then
+      args+=(-machine "q35" -cpu "max" -vga std -usb -device usb-tablet -rtc base=localtime)
+    else
+      args+=(-machine "q35" -cpu "max" -vga virtio -usb -device usb-tablet)
+    fi
+  else
+    # aarch64 virt machine
+    args+=(-machine "virt" -cpu "max" -device virtio-gpu-pci -device qemu-xhci -device usb-kbd -device usb-tablet)
+    # Try to locate UEFI firmware for aarch64
+    for fw in \
+      "${PREFIX:-/usr}/share/qemu/edk2-aarch64-code.fd" \
+      "/usr/share/AAVMF/AAVMF_CODE.fd" \
+      "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"; do
+      if [[ -f "$fw" ]]; then
+        args+=(-bios "$fw")
+        break
+      fi
+    done
+  fi
+
+  if [[ -n "$iso_path" ]]; then
+    [[ -f "$iso_path" ]] || die "ISO file not found: $iso_path"
+    args+=(-cdrom "$iso_path")
+    if (( cdrom_boot == 1 )); then
+      args+=(-boot "order=dc,menu=on")
+    fi
+  fi
+
+  echo "Starting VM '$VM_NAME'..."
+  "$qemu_bin" "${args[@]}" 2>"$logfile" || {
+    echo "Failed to start QEMU. Log:" >&2
+    cat "$logfile" >&2
+    exit 1
+  }
+
+  echo "VM '$VM_NAME' is running!"
+  echo "  VNC Viewer (AVNC):   127.0.0.1:${VM_VNC_PORT}"
+  echo "  Windows RDP:         127.0.0.1:${VM_RDP_PORT}"
+  echo "  SSH (for AI agent):  ssh -p ${VM_SSH_PORT} ${VM_SSH_USER}@127.0.0.1"
+  echo "  QMP Socket:          $qmp_sock"
+}
+
+qmp_call() {
+  local name="$1"
+  local json_cmd="$2"
+  local sock="$(vm_dir "$name")/qmp.sock"
+  [[ -S "$sock" ]] || die "QMP socket not found for '$name'. Is the VM running?"
+
+  python3 - "$sock" "$json_cmd" <<'PY'
+import json, socket, sys
+
+sock_path, cmd_str = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect(sock_path)
+
+def recv_line():
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return buf.decode("utf-8", errors="replace").strip()
+
+# Greeting
+recv_line()
+# Negotiate capabilities
+s.sendall(b'{"execute":"qmp_capabilities"}\n')
+recv_line()
+# Send command
+s.sendall((cmd_str + "\n").encode("utf-8"))
+resp = recv_line()
+print(resp)
+s.close()
+PY
+}
+
+cmd_stop() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Missing VM name."
+  shift
+  local force=0
+  [[ "${1:-}" == "--force" ]] && force=1
+
+  if ! is_running "$name"; then
+    echo "VM '$name' is not running."
+    return 0
+  fi
+
+  local pid
+  pid=$(cat "$(vm_dir "$name")/qemu.pid")
+  if (( force == 1 )); then
+    kill -9 "$pid" 2>/dev/null || true
+    echo "Force-stopped VM '$name'."
+  else
+    qmp_call "$name" '{"execute":"system_powerdown"}' >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+    echo "Sent graceful shutdown signal to VM '$name'. Use --force to kill immediately."
+  fi
+}
+
+cmd_status() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Missing VM name."
+  load_cfg "$name"
+  if is_running "$name"; then
+    local pid
+    pid=$(cat "$(vm_dir "$name")/qemu.pid")
+    echo "VM '$name': RUNNING (PID $pid) | VNC 127.0.0.1:$VM_VNC_PORT | RDP 127.0.0.1:$VM_RDP_PORT | SSH 127.0.0.1:$VM_SSH_PORT"
+  else
+    echo "VM '$name': STOPPED ($VM_OS / $VM_ARCH, ${VM_RAM}MB RAM)"
+  fi
+}
+
+cmd_list() {
+  local found=0
+  for d in "$VMS_DIR"/*; do
+    [[ -d "$d" && -f "$d/vm.conf" ]] || continue
+    found=1
+    local name
+    name=$(basename "$d")
+    cmd_status "$name"
+  done
+  if (( found == 0 )); then
+    echo "No VMs created yet. Run: phonevm create <name> --os windows|linux"
+  fi
+}
+
+cmd_exec() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Usage: phonevm exec <name> <command...>"
+  shift
+  [[ $# -gt 0 ]] || die "Missing command to execute."
+  load_cfg "$name"
+  is_running "$name" || die "VM '$name' is not running. Start it with: phonevm start $name"
+
+  ssh -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null \
+      -o ConnectTimeout=5 \
+      -p "$VM_SSH_PORT" \
+      "${VM_SSH_USER}@127.0.0.1" \
+      "$*"
+}
+
+cmd_screenshot() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Usage: phonevm screenshot <name> [output.ppm]"
+  local out="${2:-$(vm_dir "$name")/screen.ppm}"
+  is_running "$name" || die "VM '$name' is not running."
+  qmp_call "$name" "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$out\"}}" >/dev/null
+  echo "Saved VM screenshot to $out"
+}
+
+cmd_send_key() {
+  local name="${1:-}"
+  local key="${2:-}"
+  [[ -n "$name" && -n "$key" ]] || die "Usage: phonevm send-key <name> <key>"
+  is_running "$name" || die "VM '$name' is not running."
+  # Split combo like ctrl-alt-delete into QMP key list
+  local json_keys
+  json_keys=$(python3 -c 'import json,sys; print(json.dumps([{"type":"qcode","data":k} for k in sys.argv[1].split("-")]))' "$key")
+  qmp_call "$name" "{\"execute\":\"send-key\",\"arguments\":{\"keys\":${json_keys}}}" >/dev/null
+  echo "Sent key '$key' to VM '$name'."
+}
+
+cmd_info() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Missing VM name."
+  load_cfg "$name"
+  cat "$(vm_dir "$name")/vm.conf"
+}
+
+cmd_delete() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Missing VM name."
+  if is_running "$name"; then
+    die "VM '$name' is currently running. Stop it first: phonevm stop $name --force"
+  fi
+  rm -rf "$(vm_dir "$name")"
+  echo "Deleted VM '$name'."
+}
+
+main() {
+  local cmd="${1:-}"
+  [[ -n "$cmd" ]] || { usage; exit 0; }
+  shift
+  case "$cmd" in
+    create) cmd_create "$@" ;;
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    status) cmd_status "$@" ;;
+    list) cmd_list ;;
+    exec) cmd_exec "$@" ;;
+    screenshot) cmd_screenshot "$@" ;;
+    send-key) cmd_send_key "$@" ;;
+    info) cmd_info "$@" ;;
+    delete) cmd_delete "$@" ;;
+    -h|--help|help) usage ;;
+    *) die "Unknown command: $cmd. Run 'phonevm --help'." ;;
+  esac
+}
+
+main "$@"
