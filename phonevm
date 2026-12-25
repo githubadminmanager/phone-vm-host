@@ -86,9 +86,9 @@ cmd_create() {
   local ram="4096"
   local cpus="4"
   local iso=""
-  local vnc_port="5901"
-  local ssh_port="2222"
-  local rdp_port="3389"
+  local vnc_port=""
+  local ssh_port=""
+  local rdp_port=""
   local ssh_user="user"
 
   while [[ $# -gt 0 ]]; do
@@ -106,6 +106,15 @@ cmd_create() {
       *) die "Unknown option: $1" ;;
     esac
   done
+
+  # Auto-assign next free ports based on existing VMs so multiple VMs can run simultaneously
+  local offset=0
+  for existing in "$VMS_DIR"/*/vm.conf; do
+    [[ -f "$existing" ]] && offset=$((offset + 1))
+  done
+  [[ -n "$vnc_port" ]] || vnc_port=$((5901 + offset))
+  [[ -n "$ssh_port" ]] || ssh_port=$((2222 + offset))
+  [[ -n "$rdp_port" ]] || rdp_port=$((3389 + offset))
 
   [[ "$os" == "windows" || "$os" == "linux" ]] || die "--os must be 'windows' or 'linux'"
   [[ "$arch" == "x86_64" || "$arch" == "aarch64" ]] || die "--arch must be 'x86_64' or 'aarch64'"
