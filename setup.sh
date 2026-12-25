@@ -29,10 +29,24 @@ fi
 mkdir -p "$INSTALL_DIR" "$BIN_DIR"
 cp "$SCRIPT_DIR/phonevm" "$INSTALL_DIR/phonevm"
 cp "$SCRIPT_DIR/mcp-server.mjs" "$INSTALL_DIR/mcp-server.mjs"
-chmod +x "$INSTALL_DIR/phonevm" "$INSTALL_DIR/mcp-server.mjs"
+cp "$SCRIPT_DIR/bridge-server.mjs" "$INSTALL_DIR/bridge-server.mjs"
+chmod +x "$INSTALL_DIR/phonevm" "$INSTALL_DIR/mcp-server.mjs" "$INSTALL_DIR/bridge-server.mjs"
 
 ln -sf "$INSTALL_DIR/phonevm" "$BIN_DIR/phonevm"
 ln -sf "$INSTALL_DIR/mcp-server.mjs" "$BIN_DIR/phonevm-mcp"
+ln -sf "$INSTALL_DIR/bridge-server.mjs" "$BIN_DIR/phonevm-bridge"
+
+# Enable Termux external app commands so the PhoneVM Android app can control Termux automatically
+if [[ -d "$HOME/.termux" ]] || command -v termux-reload-settings >/dev/null 2>&1; then
+  mkdir -p "$HOME/.termux"
+  touch "$HOME/.termux/termux.properties"
+  if grep -q '^#* *allow-external-apps' "$HOME/.termux/termux.properties"; then
+    sed -i 's/^#* *allow-external-apps.*/allow-external-apps = true/' "$HOME/.termux/termux.properties"
+  else
+    echo 'allow-external-apps = true' >> "$HOME/.termux/termux.properties"
+  fi
+  termux-reload-settings 2>/dev/null || true
+fi
 
 # Ensure ~/.local/bin is in PATH
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
@@ -48,6 +62,7 @@ echo ""
 echo "==> Installed successfully!"
 echo "    CLI:        $BIN_DIR/phonevm"
 echo "    MCP Server: $BIN_DIR/phonevm-mcp"
+echo "    App Bridge: $BIN_DIR/phonevm-bridge"
 echo ""
 echo "Run this to reload PATH:"
 echo '  export PATH="$HOME/.local/bin:$PATH"'
